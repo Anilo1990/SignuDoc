@@ -14,6 +14,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    labels:
+      - "dockhand.update=false"
     networks:
       - signudoc_backend
 
@@ -41,6 +43,8 @@ services:
       SSO_NAME: Pocket ID
     volumes:
       - /volume2/docker/signudoc/documents:/app/.data/storage
+    labels:
+      - "dockhand.update=false"
     networks:
       - proxy
       - signudoc_backend
