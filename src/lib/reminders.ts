@@ -29,7 +29,14 @@ import {
   isEmailNotConnectedError,
   type EmailService,
 } from "./services/email.ts";
-import { buildDeadlineLine } from "./services/signing-invitation-email.ts";
+import {
+  buildAccountLine,
+  buildDeadlineLine,
+  buildSharedAddressLine,
+  describeRequestedAction,
+  subjectForSigner,
+} from "./services/signing-invitation-email.ts";
+import { findSignersSharingEmailOrNone } from "./signers-sharing-email.ts";
 import { isEmbeddedEnvelope } from "./embedding.ts";
 import { withUserEmailLegalFooter } from "./services/email-legal-footer.ts";
 import {
@@ -49,6 +56,7 @@ type ReminderEnvelopeRow = {
   id: string;
   ownerEmail: string;
   ownerName: string | null;
+  part11: boolean;
   reminderIntervalDays: number | null;
   status: EnvelopeRecord["status"];
   title: string;
@@ -63,6 +71,7 @@ type ReminderSignerRow = {
   lastNotifiedAt: number | null;
   lastNudgedAt: number | null;
   name: string;
+  role: string;
   signOrder: number;
   signingTokenExpiresAt: number | null;
   signingTokenHash: string | null;
@@ -89,6 +98,8 @@ type PersistedReminder = {
   auditEventId: string;
   envelopeExpiresAt: number | null;
   envelopeId: string;
+  /** Sent in Part 11 mode: opened with the signer's own account. */
+  envelopePart11: boolean;
   envelopeTitle: string;
   issuedLink: IssuedSigningLink;
   nextAvailableAt: number;
@@ -105,6 +116,8 @@ type PersistedReminder = {
   signerEmail: string;
   signerId: string;
   signerName: string;
+  /** An approver is reminded to approve, not to sign. */
+  signerRole: "approver" | "signer";
   senderName: string;
   userId: string;
 };
@@ -166,6 +179,7 @@ async function getReminderEnvelope(
         e.status,
         e.delivery,
         e.expires_at AS "expiresAt",
+        e.part11,
         e.reminder_interval_days AS "reminderIntervalDays",
         e.updated_at AS "updatedAt",
         u.email AS "ownerEmail",
@@ -218,6 +232,7 @@ async function getCurrentSignerForEnvelope(
         envelope_id AS "envelopeId",
         name,
         email,
+        role,
         sign_order AS "signOrder",
         status,
         signing_token_hash AS "signingTokenHash",
@@ -242,37 +257,57 @@ function buildReminderEmail(input: {
   envelopeTitle: string;
   expiresAt?: number | null;
   kind: ReminderRequest["kind"];
+  part11?: boolean;
   senderName: string;
+  /** Another signer has the same address: name who this one is for. */
+  sharedAddress?: boolean;
   signerEmail: string;
   signerName: string;
+  signerRole?: "approver" | "signer";
   signingUrl: string;
 }) {
   const automatic = input.kind === "automatic";
-  const subject = automatic
-    ? `Reminder: ${input.senderName} is waiting for your signature on "${input.envelopeTitle}"`
-    : `${input.senderName} sent you a reminder to sign "${input.envelopeTitle}"`;
+  const action = describeRequestedAction(input.signerRole);
+  const subject = subjectForSigner(
+    automatic
+      ? `Reminder: ${input.senderName} is waiting for your ${action.noun} on "${input.envelopeTitle}"`
+      : `${input.senderName} sent you a reminder to ${action.verb} "${input.envelopeTitle}"`,
+    input.signerName,
+    input.sharedAddress,
+  );
   const introLine = automatic
-    ? `${input.senderName} is still waiting for your signature on "${input.envelopeTitle}", sent through ${input.branding.productName}.`
-    : `${input.senderName} sent you a reminder to sign "${input.envelopeTitle}" through ${input.branding.productName}.`;
+    ? `${input.senderName} is still waiting for your ${action.noun} on "${input.envelopeTitle}", sent through ${input.branding.productName}.`
+    : `${input.senderName} sent you a reminder to ${action.verb} "${input.envelopeTitle}" through ${input.branding.productName}.`;
+  const sharedAddressLine = buildSharedAddressLine(
+    input.signerName,
+    input.sharedAddress,
+  );
   const deadlineLine = buildDeadlineLine(input.expiresAt);
+  const accountLine = buildAccountLine(
+    input.branding.productName,
+    action.accountLine,
+    input.part11,
+  );
   const textBody = [
     `Hi ${input.signerName},`,
     "",
     introLine,
     "",
-    "Review and sign the document here:",
+    `${action.linkText} here:`,
     input.signingUrl,
+    ...(sharedAddressLine ? ["", sharedAddressLine] : []),
     ...(deadlineLine ? ["", deadlineLine] : []),
     "",
-    `You do not need a ${input.branding.productName} account to sign.`,
+    accountLine,
     "If you receive a newer invitation or reminder link, use the newest one.",
   ].join("\n");
   const htmlBody = [
     `<p>Hi ${escapeHtml(input.signerName)},</p>`,
     `<p>${escapeHtml(introLine)}</p>`,
-    `<p><a href="${escapeHtml(input.signingUrl)}">Review and sign the document</a></p>`,
+    `<p><a href="${escapeHtml(input.signingUrl)}">${escapeHtml(action.linkText)}</a></p>`,
+    sharedAddressLine ? `<p>${escapeHtml(sharedAddressLine)}</p>` : "",
     deadlineLine ? `<p>${escapeHtml(deadlineLine)}</p>` : "",
-    `<p>You do not need a ${escapeHtml(input.branding.productName)} account to sign.</p>`,
+    `<p>${escapeHtml(accountLine)}</p>`,
     "<p>If you receive a newer invitation or reminder link, use the newest one.</p>",
   ].join("");
   const legalFooter = withUserEmailLegalFooter(
@@ -300,6 +335,10 @@ function getAutomaticReminderObstacle(
   signer: ReminderSignerRow,
   now: number,
 ): string | null {
+  if (envelope.delivery === "embedded") {
+    return "This envelope is signed in another app, so SignuDoc does not send automatic reminders for it.";
+  }
+
   if (envelope.reminderIntervalDays === null) {
     return "Automatic reminders are off for this envelope.";
   }
@@ -434,12 +473,14 @@ async function persistReminder(
       );
 
       if (nextAvailableAt > dispatchedAt) {
+        const nextAvailableAtLabel = formatReminderAvailableAt(nextAvailableAt);
+
         throw new ReminderMutationError(
-          `You can send another reminder after ${formatReminderAvailableAt(nextAvailableAt)}.`,
+          `You can send another reminder after ${nextAvailableAtLabel}.`,
           429,
           {
             nextAvailableAt,
-            nextAvailableAtLabel: formatReminderAvailableAt(nextAvailableAt),
+            nextAvailableAtLabel,
           },
         );
       }
@@ -521,6 +562,7 @@ async function persistReminder(
       auditEventId: auditEvent.id,
       envelopeExpiresAt: persistedEnvelope.expiresAt,
       envelopeId,
+      envelopePart11: persistedEnvelope.part11,
       envelopeTitle: persistedEnvelope.title,
       issuedLink,
       nextAvailableAt: getManualNudgeAvailableAt(dispatchedAt),
@@ -540,6 +582,7 @@ async function persistReminder(
       signerEmail: persistedSigner.email,
       signerId: persistedSigner.id,
       signerName: persistedSigner.name,
+      signerRole: persistedSigner.role === "approver" ? "approver" : "signer",
       userId: persistedEnvelope.userId,
     };
   }, database);
@@ -559,6 +602,11 @@ async function deliverReminder(
   let reminderMessageId: string | undefined;
 
   try {
+    const sharingEmail = await findSignersSharingEmailOrNone(
+      persisted.envelopeId,
+      database,
+    );
+
     reminderMessageId = (
       await emailService.send(
         buildReminderEmail({
@@ -567,9 +615,12 @@ async function deliverReminder(
           envelopeTitle: persisted.envelopeTitle,
           expiresAt: persisted.envelopeExpiresAt,
           kind,
+          part11: persisted.envelopePart11,
           senderName: persisted.senderName,
+          sharedAddress: sharingEmail.has(persisted.signerId),
           signerEmail: persisted.signerEmail,
           signerName: persisted.signerName,
+          signerRole: persisted.signerRole,
           signingUrl: persisted.issuedLink.url,
         }),
       )

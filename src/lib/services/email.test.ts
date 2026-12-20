@@ -1,14 +1,22 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
 import type { Resend } from "resend";
 
 import {
+  CAPTURE_IN_PRODUCTION_ERROR_MESSAGE,
   canSendEmail,
   createEmailService,
   createLazyEmailService,
+  fitsAsAttachments,
+  isCaptureEmailDriverAllowed,
+  MAX_ATTACHMENT_BYTES,
   type EmailService,
 } from "./email.ts";
+import { smtpAttachmentBudget } from "./email-smtp.ts";
 
 // What the Resend client is asked to do when the service turns a request
 // away for rate. Nothing here talks to Resend.
@@ -163,6 +171,44 @@ test("a lazy email service with no provider fails the send, not its creation (is
   await assert.rejects(service.send(MESSAGE), /RESEND_API_KEY/);
 });
 
+test("a lazy email service passes on the driver's attachment limit", async () => {
+  const service = createLazyEmailService(() =>
+    createEmailService({
+      env: { EMAIL_DRIVER: "smtp", SMTP_HOST: "smtp.example.test" },
+      smtpTransport: {
+        // @ts-expect-error Never called here.
+        async sendMail() {},
+      },
+    }),
+  );
+
+  assert.equal(
+    service.maxAttachmentBytes,
+    smtpAttachmentBudget(10 * 1024 * 1024),
+  );
+  assert.ok(service.maxAttachmentBytes! < MAX_ATTACHMENT_BYTES);
+  assert.equal(
+    fitsAsAttachments(
+      [
+        {
+          content: new Uint8Array(8 * 1024 * 1024),
+          contentType: "application/pdf",
+          filename: "signed.pdf",
+        },
+      ],
+      service.maxAttachmentBytes,
+    ),
+    false,
+  );
+
+  const unconfigured = createLazyEmailService(() =>
+    createEmailService({ env: {} }),
+  );
+
+  assert.equal(unconfigured.maxAttachmentBytes, undefined);
+  await assert.rejects(unconfigured.send(MESSAGE), /RESEND_API_KEY/);
+});
+
 test("signup knows when there is no email provider to send with (issue #95)", () => {
   assert.equal(canSendEmail({ NODE_ENV: "production" }), false);
   assert.equal(
@@ -173,7 +219,17 @@ test("signup knows when there is no email provider to send with (issue #95)", ()
     canSendEmail({ EMAIL_DRIVER: "capture", NODE_ENV: "development" }),
     true,
   );
-  // The capture driver drops mail, so a real site cannot count on it.
+  // A local production build on localhost may still use the capture driver.
+  assert.equal(
+    canSendEmail({
+      APP_URL: "http://localhost:3207",
+      EMAIL_DRIVER: "capture",
+      NODE_ENV: "production",
+    }),
+    true,
+  );
+  // The capture driver drops mail, so a real site cannot count on it, even
+  // when a Resend key is also present in the environment.
   assert.equal(
     canSendEmail({
       APP_URL: "https://sign.example.com",
@@ -182,4 +238,141 @@ test("signup knows when there is no email provider to send with (issue #95)", ()
     }),
     false,
   );
+  assert.equal(
+    canSendEmail({
+      APP_URL: "https://sign.example.com",
+      EMAIL_DRIVER: "capture",
+      NODE_ENV: "production",
+      RESEND_API_KEY: "re_test",
+    }),
+    false,
+  );
+  assert.equal(canSendEmail({ EMAIL_DRIVER: "capture", VERCEL: "1" }), false);
+  assert.equal(
+    canSendEmail({
+      EMAIL_DRIVER: "capture",
+      NODE_ENV: "production",
+      VERCEL: "1",
+    }),
+    false,
+  );
+});
+
+test("the capture driver is allowed in development and local production builds, but refused in deployed production and on Vercel (issue #212)", async () => {
+  assert.equal(isCaptureEmailDriverAllowed({}), true);
+  assert.equal(isCaptureEmailDriverAllowed({ NODE_ENV: "development" }), true);
+  assert.equal(
+    isCaptureEmailDriverAllowed({
+      APP_URL: "http://localhost:3207",
+      NODE_ENV: "production",
+    }),
+    true,
+  );
+  assert.equal(
+    isCaptureEmailDriverAllowed({
+      APP_URL: "http://127.0.0.1:3207",
+      NODE_ENV: "production",
+    }),
+    true,
+  );
+  assert.equal(
+    isCaptureEmailDriverAllowed({
+      APP_URL: "http://[::1]:3207",
+      NODE_ENV: "production",
+    }),
+    true,
+  );
+
+  assert.equal(
+    isCaptureEmailDriverAllowed({
+      APP_URL: "https://sign.example.com",
+      NODE_ENV: "production",
+    }),
+    false,
+  );
+  assert.equal(isCaptureEmailDriverAllowed({ NODE_ENV: "production" }), false);
+  assert.equal(
+    isCaptureEmailDriverAllowed({
+      APP_URL: "http://sign.example.com",
+      NODE_ENV: "production",
+    }),
+    false,
+  );
+  assert.equal(isCaptureEmailDriverAllowed({ VERCEL: "1" }), false);
+  assert.equal(
+    isCaptureEmailDriverAllowed({ NODE_ENV: "production", VERCEL: "1" }),
+    false,
+  );
+  assert.equal(
+    isCaptureEmailDriverAllowed({
+      APP_URL: "http://localhost:3207",
+      NODE_ENV: "production",
+      VERCEL: "1",
+    }),
+    false,
+  );
+
+  const outboxDir = await mkdtemp(path.join(os.tmpdir(), "signudoc-capture-"));
+  const resolveAddresses = async () => ({
+    senderAddress: "Example <dev@signudoc.localhost>",
+    supportAddress: null,
+  });
+
+  try {
+    // Allowed in development and in a loopback production build: writes captured files.
+    const devService = createEmailService({
+      env: {
+        EMAIL_CAPTURE_DIR: outboxDir,
+        EMAIL_DRIVER: "capture",
+        NODE_ENV: "development",
+      },
+      resolveAddresses,
+    });
+
+    await devService.send(MESSAGE);
+    assert.equal((await readdir(outboxDir)).length, 1);
+
+    const localProdService = createEmailService({
+      env: {
+        APP_URL: "http://localhost:3207",
+        EMAIL_CAPTURE_DIR: outboxDir,
+        EMAIL_DRIVER: "capture",
+        NODE_ENV: "production",
+      },
+      resolveAddresses,
+    });
+
+    await localProdService.send(MESSAGE);
+    assert.equal((await readdir(outboxDir)).length, 2);
+
+    // Refused in deployed production and on Vercel: throws and writes nothing.
+    for (const refusedEnv of [
+      {
+        APP_URL: "https://sign.example.com",
+        EMAIL_CAPTURE_DIR: outboxDir,
+        EMAIL_DRIVER: "capture",
+        NODE_ENV: "production",
+      },
+      {
+        EMAIL_CAPTURE_DIR: outboxDir,
+        EMAIL_DRIVER: "capture",
+        VERCEL: "1",
+      },
+      {
+        EMAIL_CAPTURE_DIR: outboxDir,
+        EMAIL_DRIVER: "capture",
+        NODE_ENV: "production",
+        VERCEL: "1",
+      },
+    ]) {
+      assert.throws(
+        () => createEmailService({ env: refusedEnv, resolveAddresses }),
+        { message: CAPTURE_IN_PRODUCTION_ERROR_MESSAGE },
+      );
+    }
+
+    assert.equal((await readdir(outboxDir)).length, 2);
+  } finally {
+    await rm(outboxDir, { force: true, recursive: true });
+  }
 });

@@ -18,6 +18,7 @@ import {
 import type { ReviewEnvelopeData } from "@/lib/envelopes";
 import { PERMITTED_USE_PATH } from "@/lib/permitted-uses";
 import { formatReminderInterval } from "@/lib/services/reminders";
+import { describeSigningOrderCount } from "@/lib/signing-steps";
 import {
   DEFAULT_ENVELOPE_DEADLINE_DAYS,
   DEFAULT_ENVELOPE_REMINDER_DAYS,
@@ -63,6 +64,8 @@ type ReviewSigner = {
   id: string;
   name: string;
   order: number;
+  /** An approver approves or rejects, with no fields. */
+  role?: "approver" | "signer";
   /** Signers who share a step sign at the same time. */
   step?: number;
   tint?: string;
@@ -104,6 +107,12 @@ export function ReviewShell({
   const [notice, setNotice] = useState<string | null>(null);
   const [sendPhase, setSendPhase] = useState<SendPhase>("idle");
   const [sendError, setSendError] = useState<string | null>(null);
+  // Set when the sender is a signer who can sign straight away.
+  const [signNow, setSignNow] = useState<{
+    emailed: boolean;
+    redirectPath: string;
+    signNowPath: string;
+  } | null>(null);
   const sendTimeoutRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -160,6 +169,8 @@ export function ReviewShell({
         error?: string;
         notifiedSignerName?: string;
         redirectPath?: string;
+        signNowEmailed?: boolean;
+        signNowPath?: string;
       } | null;
 
       if (!response.ok) {
@@ -175,6 +186,17 @@ export function ReviewShell({
       setIsConfirmationOpen(false);
       setNotice(buildSuccessMessage(notifiedSignerName));
       setSendPhase("idle");
+
+      // The sender waits for no email: they choose to sign now or later.
+      if (payload?.signNowPath?.startsWith("/sign/")) {
+        setSignNow({
+          emailed: payload.signNowEmailed !== false,
+          redirectPath,
+          signNowPath: payload.signNowPath,
+        });
+        return;
+      }
+
       sendTimeoutRef.current = window.setTimeout(() => {
         window.location.assign(redirectPath);
       }, redirectDelayMs);
@@ -304,8 +326,7 @@ export function ReviewShell({
                 Signing order
               </h2>
               <span className="pill pill-neutral">
-                {activeRecord.signers.length}{" "}
-                {activeRecord.signers.length === 1 ? "signer" : "signers"}
+                {describeSigningOrderCount(activeRecord.signers)}
               </span>
             </div>
 
@@ -352,18 +373,25 @@ export function ReviewShell({
                               style={{ backgroundColor: palette.color }}
                             />
                             Signer {signer.order}
+                            {signer.role === "approver" ? " · Approver" : ""}
                           </span>
                         </div>
 
-                        <p
-                          className={`mt-2 text-sm leading-6 ${
-                            signer.fieldSummaries.includes("Signature")
-                              ? "text-(--tertiary)"
-                              : "font-semibold text-(--danger)"
-                          }`}
-                        >
-                          {formatSignerFieldSummary(signer.fieldSummaries)}
-                        </p>
+                        {signer.role === "approver" ? (
+                          <p className="mt-2 text-sm leading-6 text-(--tertiary)">
+                            Approves or rejects the document. No fields.
+                          </p>
+                        ) : (
+                          <p
+                            className={`mt-2 text-sm leading-6 ${
+                              signer.fieldSummaries.includes("Signature")
+                                ? "text-(--tertiary)"
+                                : "font-semibold text-(--danger)"
+                            }`}
+                          >
+                            {formatSignerFieldSummary(signer.fieldSummaries)}
+                          </p>
+                        )}
                       </div>
                     </div>
                   </li>
@@ -528,15 +556,106 @@ export function ReviewShell({
                 )
               : null
           }
-          signerCount={activeRecord.signers.length}
+          approverCount={
+            activeRecord.signers.filter((signer) => signer.role === "approver")
+              .length
+          }
+          signerCount={
+            activeRecord.signers.filter((signer) => signer.role !== "approver")
+              .length
+          }
           title={activeRecord.title}
+        />
+      ) : null}
+
+      {signNow ? (
+        <SignNowDialog
+          emailed={signNow.emailed}
+          onLater={() => window.location.assign(signNow.redirectPath)}
+          onSignNow={() => window.location.assign(signNow.signNowPath)}
         />
       ) : null}
     </div>
   );
 }
 
+type SignNowDialogProps = {
+  /** False when the sender's own invitation could not be emailed. */
+  emailed: boolean;
+  onLater: () => void;
+  onSignNow: () => void;
+};
+
+/**
+ * Shown once the envelope is sent, when the sender is one of its signers
+ * and may sign now. Either way their invitation has already been emailed.
+ */
+function SignNowDialog({ emailed, onLater, onSignNow }: SignNowDialogProps) {
+  const [isLeaving, setIsLeaving] = useState(false);
+
+  function leave(action: () => void) {
+    if (isLeaving) {
+      return;
+    }
+
+    setIsLeaving(true);
+    action();
+  }
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) {
+          leave(onLater);
+        }
+      }}
+    >
+      <DialogContent className="max-w-md sm:p-8" showCloseButton={false}>
+        <div className="space-y-4">
+          <DialogHeader className="space-y-3">
+            <DialogTitle>You are a signer on this document</DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-3 text-sm leading-6 text-(--secondary)">
+                {emailed ? (
+                  <p>
+                    Sign it now in this browser, or later from the signing email
+                    we sent you. Signing now asks for the same checks as the
+                    emailed link.
+                  </p>
+                ) : (
+                  <p>
+                    We could not email you your signing link. Sign it now in
+                    this browser, or send yourself a reminder later from the
+                    envelope page. Signing now asks for the same checks as an
+                    emailed link.
+                  </p>
+                )}
+              </div>
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
+            <ShellButton
+              disabled={isLeaving}
+              onClick={() => leave(onLater)}
+              variant="secondary"
+            >
+              Later
+            </ShellButton>
+            <ShellButton disabled={isLeaving} onClick={() => leave(onSignNow)}>
+              Sign now
+            </ShellButton>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 type SendConfirmationDialogProps = {
+  /** Approvers in the signing order, who approve or reject. */
+  approverCount: number;
   deadlineDays: number;
   errorMessage: string | null;
   firstSignerName: string;
@@ -547,11 +666,25 @@ type SendConfirmationDialogProps = {
   onConfirm: () => void;
   /** Set when signers sign through the install's signing provider. */
   signatureType: string | null;
+  /** Signers in the signing order, not counting approvers. */
   signerCount: number;
   title: string;
 };
 
+/** "1 signer", "2 signers and 1 approver" and so on. */
+function describeSigningOrderPeople(
+  signerCount: number,
+  approverCount: number,
+): string {
+  const signers = `${signerCount} ${signerCount === 1 ? "signer" : "signers"}`;
+
+  return approverCount > 0
+    ? `${signers} and ${approverCount} ${approverCount === 1 ? "approver" : "approvers"}`
+    : signers;
+}
+
 function SendConfirmationDialog({
+  approverCount,
   deadlineDays,
   errorMessage,
   firstSignerName,
@@ -564,6 +697,8 @@ function SendConfirmationDialog({
   title,
 }: SendConfirmationDialogProps) {
   const [isPermittedUseConfirmed, setIsPermittedUseConfirmed] = useState(false);
+  const peopleCount = signerCount + approverCount;
+  const firstLabel = approverCount > 0 ? "person" : "signer";
 
   return (
     <Dialog
@@ -581,13 +716,13 @@ function SendConfirmationDialog({
             <DialogDescription asChild>
               <div className="space-y-3 text-sm leading-6 text-(--secondary)">
                 <p>
-                  &quot;{title}&quot; will be sent to {signerCount}{" "}
-                  {signerCount === 1 ? "signer" : "signers"}.{" "}
-                  {signerCount === 1
+                  &quot;{title}&quot; will be sent to{" "}
+                  {describeSigningOrderPeople(signerCount, approverCount)}.{" "}
+                  {peopleCount === 1
                     ? `${firstSignerName} will be notified immediately.`
                     : firstStepSize > 1
-                      ? `${firstSignerName} will be notified immediately, to sign at the same time.`
-                      : `The first signer (${firstSignerName}) will be notified immediately.`}{" "}
+                      ? `${firstSignerName} will be notified immediately, ${approverCount > 0 ? "to act" : "to sign"} at the same time.`
+                      : `The first ${firstLabel} (${firstSignerName}) will be notified immediately.`}{" "}
                   The request expires in {deadlineDays} days.
                 </p>
                 {signatureType ? (

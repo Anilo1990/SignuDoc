@@ -24,6 +24,10 @@ import {
   type StoredPageSize,
 } from "./pdf-page-geometry.ts";
 import { sha256Hex } from "./pdf-seal.ts";
+import {
+  flattenFormUnlessSigned,
+  loadSourceDocument,
+} from "./pdf-signed-source.ts";
 import { getBranding } from "../settings.ts";
 import {
   finishSignerSignedPdf,
@@ -203,6 +207,8 @@ function formatAuditTimestamp(timestamp: number | null | undefined): string {
   return value.toISOString().replace(".000Z", " UTC");
 }
 
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 function chunkLongWord(
   font: TextFace,
   size: number,
@@ -216,7 +222,9 @@ function chunkLongWord(
   const chunks: string[] = [];
   let buffer = "";
 
-  for (const character of word) {
+  // By grapheme cluster, not code point, so a Thai tone mark or vowel is
+  // never cut off from the letter it sits on.
+  for (const { segment: character } of graphemes.segment(word)) {
     const candidate = `${buffer}${character}`;
 
     if (buffer && font.widthOfTextAtSize(candidate, size) > maxWidth) {
@@ -321,13 +329,15 @@ type FieldTextLayout = {
 
 /**
  * Wraps a field value. Unlike wrapText, the spaces inside a line are kept as
- * the signer typed them; only those where a line breaks are dropped.
+ * the signer typed them; only those where a line breaks are dropped. A word
+ * wider than the box is split unless splitLongWords is false.
  */
 export function wrapFieldText(
   font: TextFace,
   size: number,
   maxWidth: number,
   text: string,
+  splitLongWords = true,
 ): string[] {
   const parts = text.trim().split(/(\s+)/);
   const lines: string[] = [];
@@ -341,7 +351,11 @@ export function wrapFieldText(
       continue;
     }
 
-    for (const chunk of chunkLongWord(font, size, maxWidth, word)) {
+    const pieces = splitLongWords
+      ? chunkLongWord(font, size, maxWidth, word)
+      : [word];
+
+    for (const chunk of pieces) {
       const candidate = currentLine
         ? `${currentLine}${pendingSpace}${chunk}`
         : chunk;
@@ -372,14 +386,15 @@ function layoutAtSize(
   maxWidth: number,
   maxHeight: number,
   size: number,
+  splitLongWords: boolean,
 ): FieldTextLayout {
-  const lines = wrapFieldText(font, size, maxWidth, text);
+  const lines = wrapFieldText(font, size, maxWidth, text, splitLongWords);
   const blockHeight =
     lines.length === 0
       ? 0
       : (lines.length - 1) * size * FIELD_TEXT_LINE_HEIGHT + size;
 
-  // A line can be wider than the box only when one character is.
+  // A line is too wide only when a whole word, or one character, is.
   const fits =
     blockHeight <= maxHeight &&
     lines.every((line) => font.widthOfTextAtSize(line, size) <= maxWidth);
@@ -387,28 +402,25 @@ function layoutAtSize(
   return { blockHeight, fits, lines, size };
 }
 
-/**
- * Lays a value out in its box: one line at the preferred size when it fits,
- * otherwise wrapped onto as many lines as it needs, at the largest size, no
- * smaller than minSize, at which every line fits. When even minSize is too
- * big, the layout at minSize is returned with fits false.
- */
-function layoutFieldText(
+/** The largest size from minSize up to largest at which the value fits. */
+function largestFittingLayout(
   font: TextFace,
   text: string,
   maxWidth: number,
   maxHeight: number,
-  preferredSize: number,
+  largest: number,
   minSize: number,
+  splitLongWords: boolean,
 ): FieldTextLayout {
-  const largest = Math.max(minSize, Math.min(preferredSize, maxHeight));
-  const atLargest = layoutAtSize(font, text, maxWidth, maxHeight, largest);
+  const layoutAt = (size: number) =>
+    layoutAtSize(font, text, maxWidth, maxHeight, size, splitLongWords);
+  const atLargest = layoutAt(largest);
 
   if (atLargest.fits) {
     return atLargest;
   }
 
-  const atSmallest = layoutAtSize(font, text, maxWidth, maxHeight, minSize);
+  const atSmallest = layoutAt(minSize);
 
   if (!atSmallest.fits) {
     return atSmallest;
@@ -421,7 +433,7 @@ function layoutFieldText(
 
   while (high - low > 0.1) {
     const middle = (low + high) / 2;
-    const layout = layoutAtSize(font, text, maxWidth, maxHeight, middle);
+    const layout = layoutAt(middle);
 
     if (layout.fits) {
       best = layout;
@@ -432,6 +444,45 @@ function layoutFieldText(
   }
 
   return best;
+}
+
+/**
+ * Lays a value out in its box: one line at the preferred size when it fits,
+ * otherwise wrapped onto as many lines as it needs, at the largest size, no
+ * smaller than minSize, at which every line fits, keeping words whole if any
+ * such size allows it. When even minSize is too big, the layout at minSize is
+ * returned with fits false.
+ */
+function layoutFieldText(
+  font: TextFace,
+  text: string,
+  maxWidth: number,
+  maxHeight: number,
+  preferredSize: number,
+  minSize: number,
+): FieldTextLayout {
+  const largest = Math.max(minSize, Math.min(preferredSize, maxHeight));
+  const wholeWords = largestFittingLayout(
+    font,
+    text,
+    maxWidth,
+    maxHeight,
+    largest,
+    minSize,
+    false,
+  );
+
+  return wholeWords.fits
+    ? wholeWords
+    : largestFittingLayout(
+        font,
+        text,
+        maxWidth,
+        maxHeight,
+        largest,
+        minSize,
+        true,
+      );
 }
 
 /** The room a text value has inside its field, as the stamp lays it out. */
@@ -763,10 +814,16 @@ async function drawFieldValue(
         Math.min(maxHeight, rect.heightPt * 0.9),
       );
 
+      const textWidth = fonts.signature.widthOfTextAtSize(
+        signatureValue,
+        fontSize,
+      );
+
+      // Centred, like a drawn signature and like the signing page shows it.
       fonts.signature.drawText(page, signatureValue, {
         color: rgb(0.12, 0.12, 0.12),
         size: fontSize,
-        x: rect.xPt + padding,
+        x: rect.xPt + Math.max(padding, (rect.widthPt - textWidth) / 2),
         y: rect.yPt + (rect.heightPt - fontSize) / 2 + fontSize * 0.1,
       });
 
@@ -788,14 +845,30 @@ async function drawFieldValue(
       // size, but a dropdown choice, or a value accepted earlier, is still
       // drawn whole, never cut off.
       const box = getTextFieldBox(rect);
-      let layout = layoutFieldText(
-        fonts.auditRegular,
-        textValue,
-        box.maxWidth,
-        box.maxHeight,
+      // A date or a name is always drawn on one line, made smaller if need
+      // be, because the signing page shows it on one line and the stamp must
+      // match what the signer saw. Even below the readable size it is not
+      // wrapped: a narrow box gives a small stamp, not a different layout.
+      const oneLineSize = Math.min(
         box.preferredSize,
-        MIN_FIELD_TEXT_SIZE,
+        box.maxWidth / fonts.auditRegular.widthOfTextAtSize(textValue, 1),
       );
+      let layout =
+        field.type === "date" || field.type === "name"
+          ? {
+              blockHeight: oneLineSize,
+              fits: true,
+              lines: [textValue],
+              size: oneLineSize,
+            }
+          : layoutFieldText(
+              fonts.auditRegular,
+              textValue,
+              box.maxWidth,
+              box.maxHeight,
+              box.preferredSize,
+              MIN_FIELD_TEXT_SIZE,
+            );
 
       for (
         let floor = LAST_RESORT_FIELD_TEXT_SIZE;
@@ -814,12 +887,18 @@ async function drawFieldValue(
 
       const { size } = layout;
       const top = rect.yPt + (rect.heightPt + layout.blockHeight) / 2;
+      // A date or a name is centred in its box, as the signing page shows it.
+      const centred = field.type === "date" || field.type === "name";
 
       layout.lines.forEach((line, index) => {
+        const lineWidth = fonts.auditRegular.widthOfTextAtSize(line, size);
+
         fonts.auditRegular.drawText(page, line, {
           color: rgb(0.12, 0.12, 0.12),
           size,
-          x: rect.xPt + box.padding,
+          x: centred
+            ? rect.xPt + Math.max(box.padding, (rect.widthPt - lineWidth) / 2)
+            : rect.xPt + box.padding,
           y: top - size * 0.8 - index * size * FIELD_TEXT_LINE_HEIGHT,
         });
       });
@@ -887,72 +966,817 @@ async function drawFieldValue(
   }
 }
 
-/**
- * Prints a Part 11 signature's manifestation just under the signature, or
- * just above it when the field sits at the foot of the page.
- */
-async function stampSignatureManifestation(
-  field: FieldRecord,
-  page: PDFPage,
+const MANIFESTATION_MARGIN_PT = 2;
+const MANIFESTATION_GUTTER_PT = 8;
+const MANIFESTATION_VERTICAL_CLEARANCE_PT = 2;
+const MANIFESTATION_PREFERRED_SIZE_PT = 6.5;
+const MANIFESTATION_MIN_READABLE_SIZE_PT = 5;
+const MANIFESTATION_LAST_RESORT_SIZE_PT = 0.5;
+const MANIFESTATION_LINE_GAP_PT = 1.5;
+
+type PageBox = {
+  bottom: number;
+  left: number;
+  right: number;
+  top: number;
+};
+
+type ManifestationTextLayout = {
+  fitsHeight: boolean;
+  fitsWidth: boolean;
+  lineHeight: number;
+  lines: string[];
+  maxLineWidth: number;
+  size: number;
+};
+
+type PlacedManifestation = {
+  box: PageBox;
+  collidesWithManifestation: boolean;
+  fitsOnPage: boolean;
+  hasCollision: boolean;
+  hasDirectOverlap: boolean;
+  lineHeight: number;
+  lines: string[];
+  size: number;
+  topBaseline: number;
+  x: number;
+};
+
+type PageManifestationTarget = {
+  field: FieldRecord;
+  rect: { heightPt: number; widthPt: number; xPt: number; yPt: number };
+  text: string;
+};
+
+function rectToPageBox(rect: {
+  heightPt: number;
+  widthPt: number;
+  xPt: number;
+  yPt: number;
+}): PageBox {
+  return {
+    bottom: rect.yPt,
+    left: rect.xPt,
+    right: rect.xPt + rect.widthPt,
+    top: rect.yPt + rect.heightPt,
+  };
+}
+
+function boxesOverlap(
+  left: PageBox,
+  right: PageBox,
+  padX = 0,
+  padY = 0,
+): boolean {
+  return (
+    left.left < right.right + padX &&
+    left.right + padX > right.left &&
+    left.bottom < right.top + padY &&
+    left.top + padY > right.bottom
+  );
+}
+
+function manifestationLineHeight(size: number): number {
+  return size + Math.min(MANIFESTATION_LINE_GAP_PT, size * 0.3);
+}
+
+function manifestationRequiredHeight(lineCount: number, size: number): number {
+  return lineCount * manifestationLineHeight(size) + size * 0.25;
+}
+
+function measureManifestationLayout(
+  font: TextFace,
+  lines: string[],
+  size: number,
+  maxWidth: number,
+  maxHeight: number,
+): ManifestationTextLayout {
+  const lineHeight = manifestationLineHeight(size);
+  const maxLineWidth = lines.reduce(
+    (widest, line) => Math.max(widest, font.widthOfTextAtSize(line, size)),
+    0,
+  );
+
+  return {
+    fitsHeight: manifestationRequiredHeight(lines.length, size) <= maxHeight,
+    fitsWidth: maxLineWidth <= maxWidth,
+    lineHeight,
+    lines,
+    maxLineWidth,
+    size,
+  };
+}
+
+function layoutManifestationText(
   font: TextFace,
   text: string,
-): Promise<void> {
-  const geometry = getDisplayedPageGeometry(page);
+  maxWidth: number,
+  maxHeight: number,
+  options: { allowVerticalShrink?: boolean } = {},
+): ManifestationTextLayout {
+  const allowVerticalShrink = options.allowVerticalShrink ?? false;
+  const parts = text.split(" | ");
 
+  // One line when it fits at a readable size, preserving the single-line
+  // manifestation whenever there is horizontal (and when constrained,
+  // vertical) room.
+  for (
+    let size = MANIFESTATION_PREFERRED_SIZE_PT;
+    size >= MANIFESTATION_MIN_READABLE_SIZE_PT;
+    size -= 0.5
+  ) {
+    const candidate = measureManifestationLayout(
+      font,
+      [text],
+      size,
+      maxWidth,
+      maxHeight,
+    );
+
+    if (candidate.fitsWidth && (!allowVerticalShrink || candidate.fitsHeight)) {
+      return candidate;
+    }
+  }
+
+  // One line per part (name, UTC time, meaning) when every part fits whole
+  // inside maxWidth at a readable size.
+  for (
+    let size = MANIFESTATION_PREFERRED_SIZE_PT;
+    size >= MANIFESTATION_MIN_READABLE_SIZE_PT;
+    size -= 0.5
+  ) {
+    const candidate = measureManifestationLayout(
+      font,
+      parts,
+      size,
+      maxWidth,
+      maxHeight,
+    );
+
+    if (candidate.fitsWidth && (!allowVerticalShrink || candidate.fitsHeight)) {
+      return candidate;
+    }
+  }
+
+  // Wrap each part independently inside maxWidth at the largest readable
+  // size that fits, so long names or narrow columns never overflow or lose
+  // text.
+  let firstWidthFit: ManifestationTextLayout | null = null;
+
+  for (
+    let size = MANIFESTATION_PREFERRED_SIZE_PT;
+    size >= MANIFESTATION_MIN_READABLE_SIZE_PT;
+    size -= 0.5
+  ) {
+    const wrapped = parts.flatMap((part) =>
+      wrapFieldText(font, size, maxWidth, part),
+    );
+    const candidate = measureManifestationLayout(
+      font,
+      wrapped,
+      size,
+      maxWidth,
+      maxHeight,
+    );
+
+    if (candidate.fitsWidth) {
+      if (!firstWidthFit) {
+        firstWidthFit = candidate;
+      }
+
+      if (candidate.fitsHeight) {
+        return candidate;
+      }
+    }
+  }
+
+  if (firstWidthFit && !allowVerticalShrink) {
+    return firstWidthFit;
+  }
+
+  // Last resort: shrink below the readable floor only when a single glyph
+  // exceeds maxWidth or neither side of the field can fit the wrapped block
+  // at a readable size, so nothing is ever clipped or truncated.
+  let fallback =
+    firstWidthFit ??
+    measureManifestationLayout(
+      font,
+      parts.flatMap((part) =>
+        wrapFieldText(font, MANIFESTATION_MIN_READABLE_SIZE_PT, maxWidth, part),
+      ),
+      MANIFESTATION_MIN_READABLE_SIZE_PT,
+      maxWidth,
+      maxHeight,
+    );
+
+  for (
+    let size = MANIFESTATION_MIN_READABLE_SIZE_PT - 0.5;
+    size >= 0.01;
+    size = size > MANIFESTATION_LAST_RESORT_SIZE_PT ? size - 0.5 : size / 2
+  ) {
+    const singleLine = measureManifestationLayout(
+      font,
+      [text],
+      size,
+      maxWidth,
+      maxHeight,
+    );
+
+    if (
+      singleLine.fitsWidth &&
+      (!allowVerticalShrink || singleLine.fitsHeight)
+    ) {
+      return singleLine;
+    }
+
+    const wrapped = parts.flatMap((part) =>
+      wrapFieldText(font, size, maxWidth, part),
+    );
+    const candidate = measureManifestationLayout(
+      font,
+      wrapped,
+      size,
+      maxWidth,
+      maxHeight,
+    );
+
+    fallback = candidate;
+
+    if (candidate.fitsWidth && (!allowVerticalShrink || candidate.fitsHeight)) {
+      return candidate;
+    }
+  }
+
+  return fallback;
+}
+
+function pickLargestFittingCandidate(
+  candidates: ReadonlyArray<PlacedManifestation | null>,
+  predicate: (candidate: PlacedManifestation) => boolean,
+): PlacedManifestation | null {
+  let best: PlacedManifestation | null = null;
+
+  for (const candidate of candidates) {
+    if (!candidate || !predicate(candidate)) {
+      continue;
+    }
+
+    if (!best || candidate.size > best.size) {
+      best = candidate;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Lays out every Part 11 signature manifestation on one page so neighboring
+ * fields and side-by-side manifestations never overlap each other or run past
+ * the page edge (issue #220).
+ */
+function layoutPageManifestations(
+  targets: readonly PageManifestationTarget[],
+  allFieldBoxes: readonly { box: PageBox; field: FieldRecord }[],
+  geometry: DisplayedPageGeometry,
+  font: TextFace,
+): Map<FieldRecord, PlacedManifestation> {
+  const margin = Math.min(
+    MANIFESTATION_MARGIN_PT,
+    geometry.widthPt / 4,
+    geometry.heightPt / 4,
+  );
+  const pageRight = geometry.widthPt - margin;
+  const pageTop = geometry.heightPt - margin;
+
+  // Rightmost signatures go first so every manifestation to the right has its
+  // final bounding box before a signature to its left computes its available
+  // horizontal width. Ties at the same x run bottom-to-top so a signature
+  // forced above at the foot of the page claims its space before one above it.
+  const ordered = [...targets].sort(
+    (left, right) =>
+      right.rect.xPt - left.rect.xPt ||
+      left.rect.yPt - right.rect.yPt ||
+      (left.field.id ?? "").localeCompare(right.field.id ?? ""),
+  );
+  const placed = new Map<FieldRecord, PlacedManifestation>();
+  const placedBoxes: PageBox[] = [];
+
+  for (const target of ordered) {
+    const { field, rect, text } = target;
+    const ownBox = rectToPageBox(rect);
+    const otherFieldBoxes = allFieldBoxes
+      .filter((entry) => entry.field !== field)
+      .map((entry) => entry.box);
+    const blockers = [...otherFieldBoxes, ...placedBoxes];
+    const xAnchor = Math.max(
+      margin,
+      Math.min(rect.xPt, Math.max(margin, pageRight - 4)),
+    );
+    const spaceBelow = Math.max(0, rect.yPt - margin);
+    const spaceAbove = Math.max(0, pageTop - (rect.yPt + rect.heightPt));
+
+    const buildPlacement = (
+      x: number,
+      topBaseline: number,
+      layout: ManifestationTextLayout,
+      fitsVertically: boolean,
+    ): PlacedManifestation => {
+      const descender = layout.size * 0.25;
+      const finalBottomBaseline =
+        topBaseline - (layout.lines.length - 1) * layout.lineHeight;
+      const box: PageBox = {
+        bottom: finalBottomBaseline - descender,
+        left: x,
+        right: x + layout.maxLineWidth,
+        top: topBaseline + layout.size,
+      };
+      const collidesWithManifestation = placedBoxes.some((blocker) =>
+        boxesOverlap(box, blocker, 0, MANIFESTATION_VERTICAL_CLEARANCE_PT),
+      );
+      const collidesWithField = otherFieldBoxes.some((blocker) =>
+        boxesOverlap(box, blocker, 0, MANIFESTATION_VERTICAL_CLEARANCE_PT),
+      );
+      const collidesWithOwnField = boxesOverlap(box, ownBox, 0, 0);
+      const hasCollision =
+        collidesWithManifestation || collidesWithField || collidesWithOwnField;
+      const hasDirectOverlap =
+        collidesWithOwnField ||
+        placedBoxes.some((blocker) => boxesOverlap(box, blocker, 0, 0)) ||
+        otherFieldBoxes.some((blocker) => boxesOverlap(box, blocker, 0, 0));
+
+      return {
+        box,
+        collidesWithManifestation,
+        fitsOnPage:
+          fitsVertically &&
+          box.left >= margin - 0.01 &&
+          box.right <= pageRight + 0.01 &&
+          box.bottom >= margin - 0.01 &&
+          box.top <= pageTop + 0.01,
+        hasCollision,
+        hasDirectOverlap,
+        lineHeight: layout.lineHeight,
+        lines: layout.lines,
+        size: layout.size,
+        topBaseline,
+        x,
+      };
+    };
+
+    const layoutAtSide = (
+      side: "below" | "above",
+      options: {
+        allowVerticalShrink: boolean;
+        constrainToVerticalBlockers?: boolean;
+        shiftLeft?: boolean;
+        verticalClearance?: number;
+      },
+    ): PlacedManifestation => {
+      const { allowVerticalShrink } = options;
+      const constrainToVerticalBlockers =
+        options.constrainToVerticalBlockers ?? false;
+      const shiftLeft = options.shiftLeft ?? false;
+      const verticalClearance =
+        options.verticalClearance ?? MANIFESTATION_VERTICAL_CLEARANCE_PT;
+      let leftBound = shiftLeft ? margin : xAnchor;
+      let rightBound = pageRight;
+      let verticalLimit = side === "below" ? spaceBelow : spaceAbove;
+      let current!: PlacedManifestation;
+      const maxPasses = blockers.length * 3 + 2;
+
+      // Each pass strictly tightens at least one horizontal or vertical bound
+      // against a finite blocker edge, so this always reaches a fixed point.
+      for (let pass = 0; pass < maxPasses; pass += 1) {
+        const maxWidth = Math.max(0.5, rightBound - leftBound);
+        const layout = layoutManifestationText(
+          font,
+          text,
+          maxWidth,
+          Math.max(0, verticalLimit),
+          { allowVerticalShrink },
+        );
+        const x = shiftLeft
+          ? Math.max(
+              leftBound,
+              Math.min(xAnchor, rightBound - layout.maxLineWidth),
+            )
+          : xAnchor;
+        const descender = layout.size * 0.25;
+        const gap = layout.lineHeight - layout.size;
+        let topBaseline: number;
+        let fitsVertically: boolean;
+
+        if (side === "below") {
+          topBaseline = rect.yPt - layout.lineHeight;
+          const bottomBaseline =
+            topBaseline - (layout.lines.length - 1) * layout.lineHeight;
+
+          fitsVertically = bottomBaseline - descender >= margin;
+          if (
+            !fitsVertically &&
+            allowVerticalShrink &&
+            !constrainToVerticalBlockers
+          ) {
+            const shiftUp = margin - (bottomBaseline - descender);
+
+            topBaseline = Math.min(
+              topBaseline + shiftUp,
+              pageTop - layout.size,
+            );
+          }
+        } else {
+          const bottomBaseline = rect.yPt + rect.heightPt + gap + descender;
+
+          topBaseline =
+            bottomBaseline + (layout.lines.length - 1) * layout.lineHeight;
+          fitsVertically = topBaseline + layout.size <= pageTop;
+
+          if (!fitsVertically && !constrainToVerticalBlockers) {
+            topBaseline = Math.min(topBaseline, pageTop - layout.size);
+          }
+        }
+
+        current = buildPlacement(x, topBaseline, layout, fitsVertically);
+
+        let nextLeftBound = leftBound;
+        let nextRightBound = rightBound;
+        let nextVerticalLimit = verticalLimit;
+
+        for (const blocker of blockers) {
+          const isRightSideBlocker =
+            blocker.left > xAnchor &&
+            (blocker.left >= rect.xPt + rect.widthPt - 1 ||
+              blocker.left - xAnchor >= 24);
+
+          if (
+            isRightSideBlocker &&
+            boxesOverlap(
+              current.box,
+              blocker,
+              MANIFESTATION_GUTTER_PT,
+              verticalClearance,
+            )
+          ) {
+            const gutter = Math.min(
+              MANIFESTATION_GUTTER_PT,
+              (blocker.left - xAnchor) * 0.25,
+            );
+            const candidateBound = blocker.left - gutter;
+
+            if (candidateBound < nextRightBound) {
+              nextRightBound = candidateBound;
+            }
+            continue;
+          }
+
+          if (
+            shiftLeft &&
+            blocker.right <= xAnchor + 0.01 &&
+            boxesOverlap(
+              current.box,
+              blocker,
+              MANIFESTATION_GUTTER_PT,
+              verticalClearance,
+            )
+          ) {
+            const gutter = Math.min(
+              MANIFESTATION_GUTTER_PT,
+              (xAnchor - blocker.right) * 0.25,
+            );
+            const candidateLeft = Math.min(xAnchor, blocker.right + gutter);
+
+            if (candidateLeft > nextLeftBound) {
+              nextLeftBound = candidateLeft;
+            }
+            continue;
+          }
+
+          if (
+            constrainToVerticalBlockers &&
+            boxesOverlap(current.box, blocker, 0, verticalClearance)
+          ) {
+            if (side === "below" && blocker.top <= rect.yPt + 0.01) {
+              const candidateHeight = Math.max(
+                0,
+                rect.yPt - (blocker.top + verticalClearance),
+              );
+
+              if (candidateHeight < nextVerticalLimit) {
+                nextVerticalLimit = candidateHeight;
+              }
+            } else if (
+              side === "above" &&
+              blocker.bottom >= rect.yPt + rect.heightPt - 0.01
+            ) {
+              const candidateHeight = Math.max(
+                0,
+                blocker.bottom - verticalClearance - (rect.yPt + rect.heightPt),
+              );
+
+              if (candidateHeight < nextVerticalLimit) {
+                nextVerticalLimit = candidateHeight;
+              }
+            }
+          }
+        }
+
+        const changed =
+          nextRightBound < rightBound - 0.01 ||
+          nextLeftBound > leftBound + 0.01 ||
+          nextVerticalLimit < verticalLimit - 0.01;
+
+        if (!changed) {
+          break;
+        }
+
+        leftBound = nextLeftBound;
+        rightBound = nextRightBound;
+        verticalLimit = nextVerticalLimit;
+      }
+
+      return current;
+    };
+
+    const layoutBeside = (
+      side: "left" | "right",
+      options: {
+        allowVerticalShrink: boolean;
+        verticalClearance?: number;
+      },
+    ): PlacedManifestation | null => {
+      const { allowVerticalShrink } = options;
+      const verticalClearance =
+        options.verticalClearance ?? MANIFESTATION_VERTICAL_CLEARANCE_PT;
+      let leftBound =
+        side === "right"
+          ? rect.xPt + rect.widthPt + MANIFESTATION_GUTTER_PT
+          : margin;
+      let rightBound =
+        side === "right" ? pageRight : rect.xPt - MANIFESTATION_GUTTER_PT;
+
+      if (rightBound - leftBound < 12) {
+        return null;
+      }
+
+      const verticalInset =
+        rect.heightPt > verticalClearance * 3 ? verticalClearance : 0;
+      const bandBottom = Math.max(margin, rect.yPt + verticalInset);
+      const bandTop = Math.min(
+        pageTop,
+        rect.yPt + rect.heightPt - verticalInset,
+      );
+      const availableHeight = bandTop - bandBottom;
+
+      if (availableHeight <= 0) {
+        return null;
+      }
+
+      let current: PlacedManifestation | null = null;
+      const maxPasses = blockers.length + 2;
+
+      for (let pass = 0; pass < maxPasses; pass += 1) {
+        const maxWidth = Math.max(0.5, rightBound - leftBound);
+        const layout = layoutManifestationText(
+          font,
+          text,
+          maxWidth,
+          availableHeight,
+          { allowVerticalShrink },
+        );
+        const descender = layout.size * 0.25;
+        const x =
+          side === "right"
+            ? leftBound
+            : Math.max(leftBound, rightBound - layout.maxLineWidth);
+        const bottomBaseline = bandBottom + descender;
+        const topBaseline =
+          bottomBaseline + (layout.lines.length - 1) * layout.lineHeight;
+        const fitsVertically = topBaseline + layout.size <= bandTop + 0.01;
+
+        current = buildPlacement(x, topBaseline, layout, fitsVertically);
+
+        let nextLeftBound = leftBound;
+        let nextRightBound = rightBound;
+
+        for (const blocker of blockers) {
+          if (
+            !boxesOverlap(
+              current.box,
+              blocker,
+              MANIFESTATION_GUTTER_PT,
+              verticalClearance,
+            )
+          ) {
+            continue;
+          }
+
+          if (side === "right" && blocker.left > leftBound) {
+            const gutter = Math.min(
+              MANIFESTATION_GUTTER_PT,
+              (blocker.left - leftBound) * 0.25,
+            );
+            const candidateRight = blocker.left - gutter;
+
+            if (candidateRight < nextRightBound) {
+              nextRightBound = candidateRight;
+            }
+          } else if (side === "left" && blocker.right < rightBound) {
+            const gutter = Math.min(
+              MANIFESTATION_GUTTER_PT,
+              (rightBound - blocker.right) * 0.25,
+            );
+            const candidateLeft = blocker.right + gutter;
+
+            if (candidateLeft > nextLeftBound) {
+              nextLeftBound = candidateLeft;
+            }
+          }
+        }
+
+        const changed =
+          nextRightBound < rightBound - 0.01 ||
+          nextLeftBound > leftBound + 0.01;
+
+        if (!changed || nextRightBound - nextLeftBound < 4) {
+          break;
+        }
+
+        leftBound = nextLeftBound;
+        rightBound = nextRightBound;
+      }
+
+      return current;
+    };
+
+    const below = layoutAtSide("below", { allowVerticalShrink: false });
+    let chosen: PlacedManifestation;
+
+    if (below.fitsOnPage && !below.hasCollision) {
+      chosen = below;
+    } else {
+      const above = layoutAtSide("above", { allowVerticalShrink: false });
+
+      if (above.fitsOnPage && !above.hasCollision) {
+        chosen = above;
+      } else {
+        const belowShifted = layoutAtSide("below", {
+          allowVerticalShrink: false,
+          shiftLeft: true,
+        });
+        const aboveShifted = layoutAtSide("above", {
+          allowVerticalShrink: false,
+          shiftLeft: true,
+        });
+
+        if (belowShifted.fitsOnPage && !belowShifted.hasCollision) {
+          chosen = belowShifted;
+        } else if (aboveShifted.fitsOnPage && !aboveShifted.hasCollision) {
+          chosen = aboveShifted;
+        } else {
+          const verticalFitCandidates = [
+            layoutAtSide("below", {
+              allowVerticalShrink: true,
+              constrainToVerticalBlockers: true,
+            }),
+            layoutAtSide("above", {
+              allowVerticalShrink: true,
+              constrainToVerticalBlockers: true,
+            }),
+            layoutAtSide("below", {
+              allowVerticalShrink: true,
+              constrainToVerticalBlockers: true,
+              shiftLeft: true,
+            }),
+            layoutAtSide("above", {
+              allowVerticalShrink: true,
+              constrainToVerticalBlockers: true,
+              shiftLeft: true,
+            }),
+          ];
+          const besideCandidates = [
+            layoutBeside("right", { allowVerticalShrink: true }),
+            layoutBeside("left", { allowVerticalShrink: true }),
+          ];
+          const readableVertical = pickLargestFittingCandidate(
+            verticalFitCandidates,
+            (candidate) =>
+              candidate.fitsOnPage &&
+              !candidate.hasCollision &&
+              candidate.size >= MANIFESTATION_MIN_READABLE_SIZE_PT,
+          );
+          const readableBeside = readableVertical
+            ? null
+            : pickLargestFittingCandidate(
+                besideCandidates,
+                (candidate) =>
+                  candidate.fitsOnPage &&
+                  !candidate.hasCollision &&
+                  candidate.size >= MANIFESTATION_MIN_READABLE_SIZE_PT,
+              );
+          const anyClear =
+            readableVertical ??
+            readableBeside ??
+            pickLargestFittingCandidate(
+              [...verticalFitCandidates, ...besideCandidates],
+              (candidate) => candidate.fitsOnPage && !candidate.hasCollision,
+            );
+
+          if (anyClear) {
+            chosen = anyClear;
+          } else {
+            const tightCandidates = [
+              layoutAtSide("below", {
+                allowVerticalShrink: true,
+                constrainToVerticalBlockers: true,
+                verticalClearance: 0,
+              }),
+              layoutAtSide("above", {
+                allowVerticalShrink: true,
+                constrainToVerticalBlockers: true,
+                verticalClearance: 0,
+              }),
+              layoutAtSide("below", {
+                allowVerticalShrink: true,
+                constrainToVerticalBlockers: true,
+                shiftLeft: true,
+                verticalClearance: 0,
+              }),
+              layoutAtSide("above", {
+                allowVerticalShrink: true,
+                constrainToVerticalBlockers: true,
+                shiftLeft: true,
+                verticalClearance: 0,
+              }),
+              layoutBeside("right", {
+                allowVerticalShrink: true,
+                verticalClearance: 0,
+              }),
+              layoutBeside("left", {
+                allowVerticalShrink: true,
+                verticalClearance: 0,
+              }),
+            ];
+            const noDirectOverlap = pickLargestFittingCandidate(
+              tightCandidates,
+              (candidate) =>
+                candidate.fitsOnPage && !candidate.hasDirectOverlap,
+            );
+
+            if (noDirectOverlap) {
+              chosen = noDirectOverlap;
+            } else if (below.fitsOnPage && !below.collidesWithManifestation) {
+              chosen = below;
+            } else if (above.fitsOnPage && !above.collidesWithManifestation) {
+              chosen = above;
+            } else if (below.fitsOnPage) {
+              chosen = below;
+            } else if (above.fitsOnPage) {
+              chosen = above;
+            } else {
+              chosen = layoutAtSide(
+                spaceBelow >= spaceAbove ? "below" : "above",
+                { allowVerticalShrink: true },
+              );
+            }
+          }
+        }
+      }
+    }
+
+    placed.set(field, chosen);
+    placedBoxes.push(chosen.box);
+  }
+
+  return placed;
+}
+
+/**
+ * Prints a Part 11 signature's manifestation just under the signature, or
+ * just above it when there is no room below.
+ */
+async function stampSignatureManifestation(
+  page: PDFPage,
+  geometry: DisplayedPageGeometry,
+  font: TextFace,
+  placement: PlacedManifestation,
+): Promise<void> {
   await drawOnDisplayedPage(page, geometry, () =>
-    drawSignatureManifestation(field, page, geometry, font, text),
+    drawSignatureManifestation(page, font, placement),
   );
 }
 
 function drawSignatureManifestation(
-  field: FieldRecord,
   page: PDFPage,
-  geometry: DisplayedPageGeometry,
   font: TextFace,
-  text: string,
+  placement: PlacedManifestation,
 ): void {
-  const pageWidth = geometry.widthPt;
-  const rect = normalizedRectToPdfRect(field, geometry);
-  const margin = 2;
-  const fullWidth = pageWidth - margin * 2;
-  const minimumSize = 5;
-  // One line when it fits at a readable size, otherwise one line per part
-  // (name, time, meaning), so nothing is shrunk away or runs off the page.
-  const oneLineSize = fitTextSize(font, text, fullWidth, 7, 6.5);
-  const lines =
-    font.widthOfTextAtSize(text, oneLineSize) <= fullWidth &&
-    oneLineSize >= minimumSize
-      ? [text]
-      : text.split(" | ");
-  const size = Math.max(
-    minimumSize,
-    Math.min(
-      ...lines.map((line) => fitTextSize(font, line, fullWidth, 7, 6.5)),
-    ),
-  );
-  const lineHeight = size + 1.5;
-  const blockHeight = lineHeight * lines.length;
-  const below = rect.yPt - blockHeight;
-  // The top line's baseline. Below the field when there is room, above it
-  // at the foot of the page.
-  const top =
-    below >= margin
-      ? rect.yPt - lineHeight
-      : Math.min(
-          rect.yPt + rect.heightPt + blockHeight - size,
-          geometry.heightPt - size - margin,
-        );
-
-  lines.forEach((line, index) => {
-    const width = font.widthOfTextAtSize(line, size);
-    // Starts under the field, moved left if it would run off the page.
-    const x = Math.max(margin, Math.min(rect.xPt, pageWidth - width - margin));
-
+  placement.lines.forEach((line, index) => {
     font.drawText(page, line, {
       color: rgb(0.2, 0.2, 0.24),
-      size,
-      x,
-      y: top - index * lineHeight,
+      size: placement.size,
+      x: placement.x,
+      y: placement.topBaseline - index * placement.lineHeight,
     });
   });
 }
@@ -1067,9 +1891,26 @@ function buildAuditLines(input: {
     },
   );
 
-  pushParagraph("Signers", input.fonts.bold, sectionFontSize, {
-    gapAfter: 4,
-  });
+  const approvers = input.signers.filter(
+    (signer) => signer.role === "approver",
+  );
+
+  pushParagraph(
+    approvers.length > 0 ? "Signers and approvers" : "Signers",
+    input.fonts.bold,
+    sectionFontSize,
+    {
+      gapAfter: 4,
+    },
+  );
+
+  if (approvers.length > 0) {
+    pushParagraph(
+      "Approvers reviewed the document and approved or rejected it. They placed no signature and nothing of theirs is stamped on the document.",
+      input.fonts.regular,
+      bodyFontSize,
+    );
+  }
 
   // Each signer is numbered by their step of the signing order. With every
   // signer in a step of their own that is their place in the list; signers
@@ -1086,9 +1927,10 @@ function buildAuditLines(input: {
   for (const signer of input.signers) {
     const actionLabel = getSignerCertificateActionLabel(input.envelope, signer);
     const step = signingStepOf(signer);
+    const roleLabel = signer.role === "approver" ? " | Approver" : "";
     const signerLabel = input.redactForRecipients
-      ? `${step}. ${signer.name} | ${actionLabel}`
-      : `${step}. ${signer.name} <${signer.email}> | ${actionLabel}`;
+      ? `${step}. ${signer.name}${roleLabel} | ${actionLabel}`
+      : `${step}. ${signer.name} <${signer.email}>${roleLabel} | ${actionLabel}`;
 
     pushParagraph(signerLabel, input.fonts.regular, bodyFontSize);
 
@@ -1098,6 +1940,34 @@ function buildAuditLines(input: {
       Boolean(input.redactForRecipients),
     )) {
       pushParagraph(`   ${detail}`, input.fonts.regular, bodyFontSize);
+    }
+  }
+
+  // Approvals on their own, so they are never read as signatures.
+  const decided = approvers.filter(
+    (signer) => signer.status === "signed" || signer.status === "declined",
+  );
+
+  if (decided.length > 0) {
+    pushParagraph("Approvals", input.fonts.bold, sectionFontSize, {
+      gapAfter: 4,
+      gapBefore: 10,
+    });
+
+    for (const approver of decided) {
+      const who = input.redactForRecipients
+        ? approver.name
+        : `${approver.name} <${approver.email}>`;
+
+      pushParagraph(
+        approver.status === "signed"
+          ? `Approved by ${who} at ${formatAuditTimestamp(approver.signedAt)}`
+          : `Rejected by ${who} at ${formatAuditTimestamp(approver.declinedAt)}${
+              approver.declineReason ? `: ${approver.declineReason}` : ""
+            }`,
+        input.fonts.regular,
+        bodyFontSize,
+      );
     }
   }
 
@@ -1295,7 +2165,16 @@ function describeSignerEvidence(
     (event) => event.metadata?.signerId === signer.id,
   );
   const details: string[] = [];
-  const signed = forSigner.find((event) => event.event === "signed");
+  const approver = signer.role === "approver";
+  // The signature, or an approver's approval.
+  const signed = forSigner.find(
+    (event) => event.event === (approver ? "approved" : "signed"),
+  );
+  // A decline or a rejection, which also say which checks the person had
+  // passed.
+  const ended = forSigner.find(
+    (event) => event.event === "declined" || event.event === "rejected",
+  );
   // A correction clears the row's consent. The first consented event for
   // this signer id can still be the previous person's, so only agreement
   // recorded after the latest standing correction counts as this
@@ -1313,11 +2192,14 @@ function describeSignerEvidence(
     }
   }
 
-  // A signer who declined in another app has no signed event; the
-  // declined event carries the same record of where it happened.
+  // A signer who declined, or an approver who rejected, in another app has
+  // no signed event; the declined or rejected event carries the same record
+  // of where it happened.
   const declined =
     signed === undefined && signer.status === "declined"
-      ? forSigner.findLast((event) => event.event === "declined")
+      ? forSigner.findLast(
+          (event) => event.event === "declined" || event.event === "rejected",
+        )
       : undefined;
   const embeddedSource = signed ?? declined;
   const embedded =
@@ -1329,7 +2211,7 @@ function describeSignerEvidence(
     embedded
       ? describeEmbeddedDelivery(embedded)
       : "possession of the emailed signing link",
-    ...readStringArray(signed?.metadata?.authMethods).map(
+    ...readStringArray((signed ?? ended)?.metadata?.authMethods).map(
       (method) => AUTHENTICATION_LABELS[method] ?? method,
     ),
   ];
@@ -1378,7 +2260,9 @@ function describeSignerEvidence(
   details.push(...describeProviderSignatureEvidence(signed, redacted));
 
   if (!redacted && signed?.ipAddress) {
-    details.push(`Signed from IP ${signed.ipAddress}`);
+    details.push(
+      `${approver ? "Approved" : "Signed"} from IP ${signed.ipAddress}`,
+    );
   }
 
   return details;
@@ -1460,21 +2344,25 @@ function getSignerCertificateActionLabel(
   envelope: EnvelopeRecord,
   signer: SignerRecord,
 ): string {
+  // An approver's turn done is an approval, and their decline a rejection.
+  const approver = signer.role === "approver";
+  const awaiting = approver ? "Awaiting approval" : "Awaiting signature";
+
   switch (signer.status) {
     case "signed":
-      return `Signed at ${formatAuditTimestamp(signer.signedAt)}`;
+      return `${approver ? "Approved" : "Signed"} at ${formatAuditTimestamp(signer.signedAt)}`;
     case "declined":
-      return `Declined at ${formatAuditTimestamp(signer.declinedAt)}`;
+      return `${approver ? "Rejected" : "Declined"} at ${formatAuditTimestamp(signer.declinedAt)}`;
     case "notified":
       if (envelope.status === "voided") {
-        return "Awaiting signature when envelope was voided";
+        return `${awaiting} when envelope was voided`;
       }
 
       if (envelope.status === "declined") {
-        return "Awaiting signature when envelope was declined";
+        return `${awaiting} when envelope was declined`;
       }
 
-      return "Awaiting signature";
+      return awaiting;
     case "pending":
       return "Not reached";
     default: {
@@ -1677,6 +2565,29 @@ export class SourceDocumentChangedError extends PdfFinalizeError {
   }
 }
 
+/**
+ * The envelope's source PDF, parsed. Only the parsed document comes back:
+ * pdf-lib copies what it reads, so the file's own bytes can be let go before
+ * the document is stamped and sealed rather than held to the end. A source
+ * that carries a digital signature is the exception: its bytes are kept, as
+ * stamping and sealing add to them rather than write the file again.
+ */
+async function loadSourcePdf(
+  storageService: StorageService,
+  key: string,
+  expectedSha256: string,
+): Promise<PDFDocument> {
+  const source = await storageService.getObject(key);
+
+  // The certificate states the source document's hash, so the stamped copy
+  // must be made from exactly that file.
+  if (sha256Hex(source.body) !== expectedSha256) {
+    throw new SourceDocumentChangedError();
+  }
+
+  return loadSourceDocument(source.body);
+}
+
 export async function renderFinalizedEnvelopePdf(
   input: {
     auditEvents: AuditEventRecord[];
@@ -1697,15 +2608,11 @@ export async function renderFinalizedEnvelopePdf(
     storageService?: StorageService;
   } = {},
 ): Promise<Uint8Array> {
-  const sourcePdfObject = await storageService.getObject(input.sourcePdfKey);
-
-  // The certificate states the source document's hash, so the stamped copy
-  // must be made from exactly that file.
-  if (sha256Hex(sourcePdfObject.body) !== input.envelope.sourcePdfHash) {
-    throw new SourceDocumentChangedError();
-  }
-
-  const pdfDocument = await PDFDocument.load(sourcePdfObject.body);
+  const pdfDocument = await loadSourcePdf(
+    storageService,
+    input.sourcePdfKey,
+    input.envelope.sourcePdfHash,
+  );
 
   const stampedFields = input.fields
     .filter(shouldStampField)
@@ -1753,6 +2660,15 @@ export async function renderFinalizedEnvelopePdf(
   const storedPages = new Map(
     input.pages.map((page) => [page.pageNumber, page]),
   );
+  const pageManifestations = new Map<
+    number,
+    {
+      allFieldBoxes: Array<{ box: PageBox; field: FieldRecord }>;
+      geometry: DisplayedPageGeometry;
+      page: PDFPage;
+      targets: PageManifestationTarget[];
+    }
+  >();
 
   for (const placedField of stampedFields) {
     const page = pdfDocument.getPage(placedField.page - 1);
@@ -1780,24 +2696,62 @@ export async function renderFinalizedEnvelopePdf(
       geometry,
     );
 
-    const manifestation =
-      field.type === "signature" ? manifestations.get(field.signerId) : null;
+    if (manifestations.size > 0) {
+      let pageContext = pageManifestations.get(placedField.page);
 
-    if (manifestation) {
-      await stampSignatureManifestation(
+      if (!pageContext) {
+        pageContext = {
+          allFieldBoxes: [],
+          geometry,
+          page,
+          targets: [],
+        };
+        pageManifestations.set(placedField.page, pageContext);
+      }
+
+      const rect = normalizedRectToPdfRect(field, geometry);
+
+      pageContext.allFieldBoxes.push({
+        box: rectToPageBox(rect),
         field,
-        page,
-        faces.regular,
-        manifestation,
-      );
+      });
+
+      const manifestation =
+        field.type === "signature" ? manifestations.get(field.signerId) : null;
+
+      if (manifestation) {
+        pageContext.targets.push({ field, rect, text: manifestation });
+      }
     }
   }
 
-  try {
-    pdfDocument.getForm().flatten();
-  } catch {
-    // Many source PDFs have no AcroForm. Stamping still produces the final locked view.
+  for (const pageContext of pageManifestations.values()) {
+    if (pageContext.targets.length === 0) {
+      continue;
+    }
+
+    const placed = layoutPageManifestations(
+      pageContext.targets,
+      pageContext.allFieldBoxes,
+      pageContext.geometry,
+      faces.regular,
+    );
+
+    for (const target of pageContext.targets) {
+      const placement = placed.get(target.field);
+
+      if (placement) {
+        await stampSignatureManifestation(
+          pageContext.page,
+          pageContext.geometry,
+          faces.regular,
+          placement,
+        );
+      }
+    }
   }
+
+  flattenFormUnlessSigned(pdfDocument);
 
   if (input.includeAuditTrail) {
     appendAuditTrailPages({

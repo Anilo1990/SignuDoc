@@ -29,6 +29,7 @@ import {
   replaceDraftEnvelopeFields,
   replaceDraftEnvelopeSigners,
 } from "./envelopes.ts";
+import { PART11_SHARED_EMAIL_MESSAGE } from "./part11.ts";
 import {
   createStorageService,
   type StorageService,
@@ -649,8 +650,9 @@ test("retrying a confirmed Part 11 batch keeps a skipped row skipped after the s
   await database.query(
     `
       insert into public."user" (
-        id, name, email, role, "emailVerified", identity_verified_at, signing_locked_at
-      ) values ($1, 'Ann Ready', $2, 'user', true, 1, null)
+        id, name, email, role, "emailVerified", identity_verified_at, signing_locked_at,
+        identity_verified_name, identity_verified_email
+      ) values ($1, 'Ann Ready', $2, 'user', true, 1, null, 'Ann Ready', $2)
     `,
     [readyUserId, readyEmail],
   );
@@ -713,8 +715,9 @@ test("retrying a confirmed Part 11 batch keeps a skipped row skipped after the s
     await database.query(
       `
         insert into public."user" (
-          id, name, email, role, "emailVerified", identity_verified_at, signing_locked_at
-        ) values ($1, 'Ada Later', $2, 'user', true, 1, null)
+          id, name, email, role, "emailVerified", identity_verified_at, signing_locked_at,
+          identity_verified_name, identity_verified_email
+        ) values ($1, 'Ada Later', $2, 'user', true, 1, null, 'Ada Later', $2)
       `,
       [skippedUserId, skippedEmail],
     );
@@ -743,6 +746,167 @@ test("retrying a confirmed Part 11 batch keeps a skipped row skipped after the s
       ).rowCount,
       0,
     );
+  } finally {
+    if (previous.rowCount) {
+      await database.query(
+        `update app_settings set part11_mode = $1 where id`,
+        [previous.rows[0]!.part11_mode],
+      );
+    } else {
+      await database.query(`delete from app_settings where id`);
+    }
+  }
+});
+
+test("a Part 11 row goes out only in the confirmed person's name, and is signed in that name", async () => {
+  const userId = await createUser();
+  const template = await createOneRoleTemplate(userId);
+  const accountEmail = `alice-${randomUUID()}@example.test`;
+  const accountId = randomUUID();
+
+  createdUsers.push(accountId);
+  await database.query(
+    `
+      insert into public."user" (
+        id, name, email, role, "emailVerified", identity_verified_at, signing_locked_at,
+        identity_verified_name, identity_verified_email
+      ) values ($1, 'Alice Account Holder', $2, 'user', true, 1, null, 'Alice Account Holder', $2)
+    `,
+    [accountId, accountEmail],
+  );
+
+  const previous = await database.query<{ part11_mode: boolean }>(
+    `select part11_mode from app_settings where id`,
+  );
+
+  await database.query(
+    `
+      insert into app_settings (id, signup_mode, created_at, updated_at, part11_mode)
+      values (true, 'open', 1, 1, true)
+      on conflict (id) do update set part11_mode = true
+    `,
+  );
+
+  try {
+    const refused = await bulkSendFromTemplate(
+      userId,
+      template.id,
+      confirmBody(`name,email\nDr Victim Name,${accountEmail}\n`, {
+        signatureMeaning: "approval",
+      }),
+      { ...options(), sender: senderFor(userId) },
+    );
+
+    assert.equal(refused.rows[0]?.status, "skipped");
+    assert.match(
+      refused.rows[0]?.reason ?? "",
+      /confirmed as Alice Account Holder/,
+    );
+
+    // The same person written another way still goes.
+    const result = await bulkSendFromTemplate(
+      userId,
+      template.id,
+      confirmBody(`name,email\nalice holder,${accountEmail.toUpperCase()}\n`, {
+        signatureMeaning: "approval",
+      }),
+      { ...options(), sender: senderFor(userId) },
+    );
+
+    assert.equal(result.rows[0]?.status, "sent", result.rows[0]?.reason ?? "");
+
+    const signer = await database.query<{ name: string; userId: string }>(
+      `select name, user_id as "userId" from signers where envelope_id = $1`,
+      [result.rows[0]?.envelopeId],
+    );
+
+    // Named as the administrator confirmed them, not as the CSV had it.
+    assert.deepEqual(signer.rows, [
+      { name: "Alice Account Holder", userId: accountId },
+    ]);
+
+    // The send is recorded in the same name the signer row carries.
+    const sent = await database.query<{ signerName: string }>(
+      `
+        select metadata->>'signerName' as "signerName"
+        from audit_events
+        where envelope_id = $1 and event = 'sent'
+      `,
+      [result.rows[0]?.envelopeId],
+    );
+
+    assert.deepEqual(sent.rows, [{ signerName: "Alice Account Holder" }]);
+  } finally {
+    if (previous.rowCount) {
+      await database.query(
+        `update app_settings set part11_mode = $1 where id`,
+        [previous.rows[0]!.part11_mode],
+      );
+    } else {
+      await database.query(`delete from app_settings where id`);
+    }
+  }
+});
+
+test("Part 11 mode skips a row whose two signers share an email address, on preview and on sending", async () => {
+  const userId = await createUser();
+  const template = await createTwoRoleTemplate(userId);
+  const sharedEmail = `alex-${randomUUID()}@example.test`;
+  const accountId = randomUUID();
+
+  // One confirmed account at the address. Both names in the row match it (a
+  // middle initial is allowed), so each signer passes the account check on
+  // their own, and only the shared address can stop the row.
+  createdUsers.push(accountId);
+  await database.query(
+    `
+      insert into public."user" (
+        id, name, email, role, "emailVerified", identity_verified_at, signing_locked_at,
+        identity_verified_name, identity_verified_email
+      ) values ($1, 'Alex Lee', $2, 'user', true, 1, null, 'Alex Lee', $2)
+    `,
+    [accountId, sharedEmail],
+  );
+
+  const csv = twoRoleCsv([
+    ["Alex Lee", sharedEmail, "Alex M Lee", sharedEmail.toUpperCase(), "Lease"],
+  ]);
+  const before = await countEnvelopes(userId);
+  const previous = await database.query<{ part11_mode: boolean }>(
+    `select part11_mode from app_settings where id`,
+  );
+
+  await database.query(
+    `
+      insert into app_settings (id, signup_mode, created_at, updated_at, part11_mode)
+      values (true, 'open', 1, 1, true)
+      on conflict (id) do update set part11_mode = true
+    `,
+  );
+
+  try {
+    const preview = await bulkSendFromTemplate(
+      userId,
+      template.id,
+      { csv, signatureMeaning: "approval" },
+      options(),
+    );
+
+    assert.equal(preview.rows[0]?.status, "skipped");
+    assert.equal(preview.rows[0]?.reason, PART11_SHARED_EMAIL_MESSAGE);
+
+    const result = await bulkSendFromTemplate(
+      userId,
+      template.id,
+      confirmBody(csv, { signatureMeaning: "approval" }),
+      { ...options(), sender: senderFor(userId) },
+    );
+
+    assert.equal(result.summary.sent, 0);
+    assert.equal(result.summary.failed, 0);
+    assert.equal(result.summary.skipped, 1);
+    assert.equal(result.rows[0]?.reason, PART11_SHARED_EMAIL_MESSAGE);
+    assert.equal(await countEnvelopes(userId), before);
   } finally {
     if (previous.rowCount) {
       await database.query(
@@ -855,6 +1019,165 @@ test("a template with no signature field is refused before any row is ready", as
       error instanceof BulkSendError && /Signature field/.test(error.message),
   );
   assert.equal(await countEnvelopes(userId), 1);
+});
+
+test("in Part 11 mode a template whose signers share a step is refused before any row is ready", async () => {
+  const userId = await createUser();
+  const template = await createTwoRoleTemplate(userId, { sameStep: true });
+  const before = await countEnvelopes(userId);
+  const csv = twoRoleCsv([
+    [
+      "Ada",
+      `ada-${randomUUID()}@example.test`,
+      "Ben",
+      `ben-${randomUUID()}@example.test`,
+      "Lease",
+    ],
+  ]);
+  const previous = await database.query<{ part11_mode: boolean }>(
+    `select part11_mode from app_settings where id`,
+  );
+
+  await database.query(
+    `
+      insert into app_settings (id, signup_mode, created_at, updated_at, part11_mode)
+      values (true, 'open', 1, 1, true)
+      on conflict (id) do update set part11_mode = true
+    `,
+  );
+
+  try {
+    for (const body of [
+      { csv },
+      confirmBody(csv, { signatureMeaning: "approval" }),
+    ]) {
+      await assert.rejects(
+        bulkSendFromTemplate(userId, template.id, body, {
+          ...options(),
+          sender: senderFor(userId),
+        }),
+        (error: unknown) =>
+          error instanceof BulkSendError &&
+          error.statusCode === 400 &&
+          /one signer after another/.test(error.message),
+      );
+    }
+
+    assert.equal(await countEnvelopes(userId), before);
+  } finally {
+    if (previous.rowCount) {
+      await database.query(
+        `update app_settings set part11_mode = $1 where id`,
+        [previous.rows[0]!.part11_mode],
+      );
+    } else {
+      await database.query(`delete from app_settings where id`);
+    }
+  }
+});
+
+async function createDropdownTemplate(
+  userId: string,
+  dropdown: { height: number; width: number },
+) {
+  const choices = [
+    "Approved with the conditions listed in the schedule",
+    "Rejected until the landlord answers the open questions",
+  ];
+  const draft = await createDraftEnvelope(
+    userId,
+    {
+      sourcePdf: { body: sourcePdf, filename: "dropdown.pdf" },
+      title: "Dropdown Agreement",
+    },
+    options(),
+  );
+  const saved = await replaceDraftEnvelopeSigners(
+    userId,
+    draft.envelope.id,
+    {
+      signers: [{ email: "riley@example.test", name: "Riley Recipient" }],
+    },
+    database,
+  );
+  const signerId = saved.signers[0]!.id;
+
+  await replaceDraftEnvelopeFields(
+    userId,
+    draft.envelope.id,
+    {
+      fields: [
+        field(signerId, "signature", 0.1),
+        field(signerId, "dropdown", 0.3, { options: choices, ...dropdown }),
+      ],
+    },
+    database,
+  );
+
+  return saveEnvelopeAsTemplate(
+    userId,
+    draft.envelope.id,
+    { name: "Dropdown Agreement", roleNames: ["Signer"] },
+    options(),
+  );
+}
+
+test("a template with an unreadable dropdown is refused on preview and leaves zero orphan drafts (issue #223)", async () => {
+  const userId = await createUser();
+  const narrowTemplate = await createDropdownTemplate(userId, {
+    height: 0.012,
+    width: 0.05,
+  });
+  const invitationsBefore = (await capturedInvitations()).length;
+  const csv = `name,email\nAnn,ann-${randomUUID()}@example.test\nBen,ben-${randomUUID()}@example.test\n`;
+
+  await assert.rejects(
+    bulkSendFromTemplate(userId, narrowTemplate.id, { csv }, options()),
+    (error: unknown) =>
+      error instanceof BulkSendError &&
+      error.statusCode === 400 &&
+      /dropdown for Signer on page 1 is too small/.test(error.message),
+  );
+  await assert.rejects(
+    bulkSendFromTemplate(userId, narrowTemplate.id, confirmBody(csv), {
+      ...options(),
+      sender: senderFor(userId),
+    }),
+    (error: unknown) =>
+      error instanceof BulkSendError &&
+      error.statusCode === 400 &&
+      /dropdown for Signer on page 1 is too small/.test(error.message),
+  );
+  assert.equal(await countEnvelopes(userId), 1);
+  assert.equal((await capturedInvitations()).length, invitationsBefore);
+
+  // Wider dropdown control marks all rows Ready on preview and sends cleanly.
+  const wideTemplate = await createDropdownTemplate(userId, {
+    height: 0.03,
+    width: 0.6,
+  });
+  const preview = await bulkSendFromTemplate(
+    userId,
+    wideTemplate.id,
+    { csv },
+    options(),
+  );
+
+  assert.equal(preview.summary.ok, 2);
+  assert.deepEqual(
+    preview.rows.map((row) => row.status),
+    ["ok", "ok"],
+  );
+
+  const sent = await bulkSendFromTemplate(
+    userId,
+    wideTemplate.id,
+    confirmBody(csv),
+    { ...options(), sender: senderFor(userId) },
+  );
+
+  assert.equal(sent.summary.sent, 2);
+  assert.equal((await capturedInvitations()).length, invitationsBefore + 2);
 });
 
 test("confirming the same batch key does not send the envelopes again", async () => {

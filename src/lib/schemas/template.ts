@@ -1,6 +1,10 @@
 import { z } from "zod";
 
-import { MAX_SIGNERS_CEILING, signatureMeanings } from "../types/domain.ts";
+import {
+  MAX_SIGNERS_CEILING,
+  recipientRoles,
+  signatureMeanings,
+} from "../types/domain.ts";
 import {
   emailSchema,
   envelopeTitleSchema,
@@ -8,7 +12,7 @@ import {
   nameSchema,
   nonEmptyStringSchema,
 } from "./common.ts";
-import { duplicateSignerEmailMessage } from "./signer.ts";
+import { duplicateSignerEmailMessage, signerIdentityKey } from "./signer.ts";
 
 export const MAX_TEMPLATE_ROLE_NAME_LENGTH = 60;
 
@@ -27,6 +31,9 @@ export const templateRoleSchema = z.object({
   // sign at the same time. Templates saved before steps existed have none,
   // and their roles sign one after the other.
   step: z.number().int().positive().max(MAX_SIGNERS_CEILING).optional(),
+  // Whether the person in this role signs or only approves. Templates
+  // saved before approvers existed have none, and every role signs.
+  kind: z.enum(recipientRoles).optional(),
 });
 
 /** A template's roles, in the order their people will sign. */
@@ -90,12 +97,13 @@ export const useTemplateSchema = z.object({
     .min(1)
     .max(MAX_SIGNERS_CEILING)
     .superRefine((signers, ctx) => {
-      const emails = new Set<string>();
+      // Two people may share an address when their names differ.
+      const people = new Set<string>();
 
       for (const [index, signer] of signers.entries()) {
-        const email = signer.email.toLowerCase();
+        const person = signerIdentityKey(signer);
 
-        if (emails.has(email)) {
+        if (people.has(person)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             message: duplicateSignerEmailMessage,
@@ -103,7 +111,7 @@ export const useTemplateSchema = z.object({
           });
         }
 
-        emails.add(email);
+        people.add(person);
       }
     }),
   title: envelopeTitleSchema,

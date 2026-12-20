@@ -7,6 +7,7 @@ import {
   withTransaction,
 } from "./db/connection.ts";
 import { revokeApiKeysForUser } from "./api-keys.ts";
+import { CURRENT_IDENTITY_VERIFIED_AT_SQL } from "./part11.ts";
 import type { RequestClient } from "./security/request.ts";
 import { recordSystemAuditEvent } from "./services/system-audit.ts";
 
@@ -50,6 +51,11 @@ export type Person = {
 export type PeopleList = {
   /** Administrators among every account, not only the ones listed. */
   administratorCount: number;
+  /**
+   * Administrators whose own account is not being closed. The last of
+   * these cannot give up the role (issue #208).
+   */
+  stayingAdministratorCount: number;
   /** The first accounts that match, at most five hundred of them. */
   people: Person[];
   /** How many accounts match. More than `people` holds when it was cut. */
@@ -88,7 +94,7 @@ const PERSON_COLUMNS = `
   u.role,
   u."emailVerified" AS "emailVerified",
   u."createdAt" AS "createdAt",
-  u.identity_verified_at AS "identityVerifiedAt",
+  ${CURRENT_IDENTITY_VERIFIED_AT_SQL} AS "identityVerifiedAt",
   u.identity_verification_note AS "identityVerificationNote",
   u.signing_locked_at AS "signingLockedAt",
   u."twoFactorEnabled" AS "twoFactorEnabled",
@@ -151,12 +157,21 @@ export async function listPeople(
     `,
     [needle],
   );
-  const counts = await queryOne<{ administratorCount: number; total: number }>(
+  const counts = await queryOne<{
+    administratorCount: number;
+    stayingAdministratorCount: number;
+    total: number;
+  }>(
     database,
     `
       SELECT
         count(*) FILTER (WHERE ${MATCHES_SEARCH})::int AS total,
-        count(*) FILTER (WHERE u.role = 'admin')::int AS "administratorCount"
+        count(*) FILTER (WHERE u.role = 'admin')::int AS "administratorCount",
+        count(*) FILTER (
+          WHERE u.role = 'admin' AND NOT EXISTS (
+            SELECT 1 FROM account_closure_requests c WHERE c.user_id = u.id
+          )
+        )::int AS "stayingAdministratorCount"
       FROM "user" u
     `,
     [needle],
@@ -165,6 +180,7 @@ export async function listPeople(
   return {
     administratorCount: counts?.administratorCount ?? 0,
     people: rows.map(mapPerson),
+    stayingAdministratorCount: counts?.stayingAdministratorCount ?? 0,
     // Never fewer than are listed, should an account arrive in between.
     total: Math.max(counts?.total ?? 0, rows.length),
   };

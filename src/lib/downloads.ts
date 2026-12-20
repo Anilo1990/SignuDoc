@@ -10,6 +10,7 @@ import {
   envelopeRecordSchema,
   type EnvelopeRecord,
 } from "./schemas/envelope.ts";
+import type { SelectionRule } from "./field-choices.ts";
 import { truncateToWholeCharacters } from "./text-truncate.ts";
 import { fieldRecordSchema, type FieldRecord } from "./schemas/field.ts";
 import { signerRecordSchema, type SignerRecord } from "./schemas/signer.ts";
@@ -31,6 +32,7 @@ import {
 } from "./services/storage.ts";
 import { getRecipientCertificateKey } from "./services/storage-keys.ts";
 import { type DownloadFileType } from "./types/domain.ts";
+import { type DateFormat } from "./signing-date.ts";
 
 type EnvelopeRow = {
   completedAt: number | null;
@@ -74,6 +76,8 @@ type SignerRow = {
   lastNotifiedAt: number | null;
   lastNudgedAt: number | null;
   name: string;
+  /** Read only where the certificate is made again. */
+  role?: string;
   signedAt: number | null;
   signOrder: number;
   signingStep?: number | null;
@@ -87,8 +91,11 @@ type SignerRow = {
 type FieldRow = {
   checked: boolean | null;
   createdAt: number;
+  dateFormat: DateFormat | null;
   envelopeId: string;
   groupId: string | null;
+  selectionCount: number | null;
+  selectionRule: SelectionRule | null;
   height: number;
   id: string;
   imageKey: string | null;
@@ -155,6 +162,7 @@ function mapSignerRow(row: SignerRow): SignerRecord {
     lastNotifiedAt: row.lastNotifiedAt,
     lastNudgedAt: row.lastNudgedAt,
     name: row.name,
+    role: row.role === "approver" ? "approver" : undefined,
     signOrder: row.signOrder,
     signingStep: row.signingStep ?? null,
     signedAt: row.signedAt,
@@ -171,7 +179,10 @@ function mapFieldRow(row: FieldRow): FieldRecord {
     checked: row.checked,
     createdAt: row.createdAt,
     envelopeId: row.envelopeId,
+    dateFormat: row.dateFormat ?? undefined,
     groupId: row.groupId ?? undefined,
+    selectionCount: row.selectionCount ?? undefined,
+    selectionRule: row.selectionRule ?? undefined,
     height: row.height,
     id: row.id,
     imageKey: row.imageKey,
@@ -346,11 +357,13 @@ async function listSignersForEnvelope(
         signed_at AS "signedAt",
         declined_at AS "declinedAt",
         decline_reason AS "declineReason",
+        role,
         created_at AS "createdAt",
         updated_at AS "updatedAt"
       FROM signers
       WHERE envelope_id = $1
-        AND role = 'signer'
+        -- The signing order: signers and approvers, never copy recipients.
+        AND role IN ('signer', 'approver')
       ORDER BY sign_order ASC, id ASC
     `,
     [envelopeId],
@@ -478,6 +491,9 @@ async function listFieldsForEnvelope(
         checked,
         options,
         group_id AS "groupId",
+        selection_rule AS "selectionRule",
+        selection_count AS "selectionCount",
+        date_format AS "dateFormat",
         submitted_at AS "submittedAt",
         created_at AS "createdAt",
         updated_at AS "updatedAt"

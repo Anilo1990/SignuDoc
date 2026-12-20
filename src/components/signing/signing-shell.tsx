@@ -23,8 +23,10 @@ type SigningShellProps = {
   embedOrigin?: string | null;
   initialState?: SigningUnavailableState;
   record?: SigningPayload;
+  savedSignature?: string | null;
   /** Set when the signer came back from a signing provider without signing. */
   signatureProblem?: ProviderSignatureProblem | null;
+  canRememberSignature?: boolean;
   token: string;
   verification?: SigningVerificationState;
 };
@@ -43,8 +45,9 @@ const tokenStateCopy: Record<
     description: "Request a new signing link from the sender.",
   },
   "already-signed": {
-    title: "You've already signed",
-    description: "You already completed your signature for this document.",
+    title: "You've already finished",
+    description:
+      "You already signed or approved this document. No further action is needed.",
   },
   completed: {
     title: "This envelope has been completed",
@@ -59,7 +62,7 @@ const tokenStateCopy: Record<
   declined: {
     title: "This envelope has been declined",
     description:
-      "A signer declined this document. No further action is needed.",
+      "A signer declined, or an approver rejected, this document. No further action is needed.",
   },
 };
 
@@ -67,7 +70,9 @@ export function SigningShell({
   embedOrigin = null,
   initialState,
   record,
+  savedSignature = null,
   signatureProblem,
+  canRememberSignature = false,
   token,
   verification,
 }: SigningShellProps) {
@@ -76,7 +81,9 @@ export function SigningShell({
       <SigningLiveShell
         embedOrigin={embedOrigin}
         record={record}
+        savedSignature={savedSignature}
         signatureProblem={signatureProblem}
+        canRememberSignature={canRememberSignature}
       />
     );
   }
